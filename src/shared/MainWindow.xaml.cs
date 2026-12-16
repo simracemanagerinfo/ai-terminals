@@ -49,6 +49,15 @@ public partial class MainWindow : Window
     public MainWindow(string requestedProject)
     {
         InitializeComponent();
+        var assembly = typeof(MainWindow).Assembly;
+        var fullVersion = System.Reflection.CustomAttributeExtensions
+            .GetCustomAttribute<System.Reflection.AssemblyInformationalVersionAttribute>(assembly)
+            ?.InformationalVersion ?? assembly.GetName().Version?.ToString() ?? "unknown";
+        var parts = fullVersion.Split('+', 2);
+        var revision = parts.Length == 2 ? parts[1] : "";
+        VersionLabel.Text = "v" + parts[0] +
+            (revision.Length > 0 ? " · " + revision[..Math.Min(7, revision.Length)] : "");
+        VersionLabel.ToolTip = TerminalBrand.Title + " " + fullVersion;
         ConversationsList.ItemsSource = _sidebar;
         // Pre-attach an empty menu: WPF may not open a context menu on the
         // first right-click when ContextMenu is initially null.
