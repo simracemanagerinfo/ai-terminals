@@ -145,9 +145,14 @@
       <Border Grid.Row="1" BorderBrush="#3F2C24" BorderThickness="1" Margin="10" Background="#16110F">
         <wv2:WebView2 x:Name="TerminalView"/>
       </Border>
-      <TextBlock Grid.Row="2" x:Name="FooterStatus" Margin="15,0"
-                 Foreground="#A9998E" FontSize="11" VerticalAlignment="Center"
-                 Text="Avvio renderer locale..."/>
+      <DockPanel Grid.Row="2" Margin="15,0" LastChildFill="True">
+        <TextBlock DockPanel.Dock="Right" x:Name="VersionLabel"
+                   Foreground="#A9998E" FontSize="10" VerticalAlignment="Center"
+                   Margin="12,0,0,0"/>
+        <TextBlock x:Name="FooterStatus" Foreground="#A9998E" FontSize="11"
+                   VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
+                   Text="Avvio renderer locale..."/>
+      </DockPanel>
     </Grid>
   </Grid>
 </Window>
