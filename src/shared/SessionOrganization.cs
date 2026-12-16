@@ -133,7 +133,8 @@ public sealed class SessionOrganization
     public bool CanMoveFolder(string project, string id, string parentId)
     {
         var folders = Folders(project);
-        if (!folders.Any(x => x.Id == id)) return false;
+        var current = folders.FirstOrDefault(x => x.Id == id);
+        if (current is null || current.ParentId == parentId) return false;
         try
         {
             ValidateTree(folders.Select(x => x.Id == id ? x with { ParentId = parentId } : x));
@@ -272,8 +273,15 @@ public sealed class SessionOrganization
     {
         // A v1 reader must not flatten nested folders on save. Old files
         // remain readable until the first actual hierarchy is persisted.
-        if (_state.Projects.Values.Any(p => p.Folders.Any(f => f.ParentId != Unfiled)))
+        if (_state.Version == 1 && _state.Projects.Values.Any(p => p.Folders.Any(f => f.ParentId != Unfiled)))
+        {
+            // Keep the last flat-format file for manual rollback. Never
+            // replace an existing backup or overwrite it on later updates.
+            var backup = _file + ".v1.bak";
+            if (File.Exists(_file) && !File.Exists(backup))
+                File.Copy(_file, backup, overwrite: false);
             _state.Version = 2;
+        }
         var parent = Path.GetDirectoryName(_file)!;
         Directory.CreateDirectory(parent);
         var temp = Path.Combine(parent, ".folders-" + Guid.NewGuid().ToString("N") + ".tmp");
