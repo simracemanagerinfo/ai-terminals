@@ -111,6 +111,22 @@ jobs:
           dotnet publish src/codex/CodexTerminal.csproj --configuration Release --runtime win-x64 --self-contained true -p:PublishSingleFile=false --output "$env:GITHUB_WORKSPACE/out/CodexTerminal"
           if ($LASTEXITCODE -ne 0) { throw 'Codex Terminal publish failed' }
 
+      - name: Verify compiled application versions
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($agent in @('Claude','Codex')) {
+            $project = "src/$($agent.ToLowerInvariant())/$($agent)Terminal.csproj"
+            [xml]$xml = Get-Content -LiteralPath $project -Raw
+            $expected = [string]$xml.Project.PropertyGroup.Version
+            $dll = "out/$($agent)Terminal/$($agent)Terminal.dll"
+            $actual = (Get-Item -LiteralPath $dll).VersionInfo.ProductVersion
+            if ($actual -ne $expected -and -not $actual.StartsWith($expected + '+', [StringComparison]::Ordinal)) {
+              throw "Unexpected compiled version for ${agent}: $actual (expected $expected)"
+            }
+            Write-Host "[PASS] $agent application version: $actual"
+          }
+
       - name: Verify both independent packages
         shell: pwsh
         run: |
