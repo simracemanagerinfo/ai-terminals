@@ -9,7 +9,7 @@
 ; A new installer can display a Windows SmartScreen reputation warning until
 ; this release is signed and its publisher reputation is established.
 
-#define AppVersion "1.1.3-preview.1"
+#define AppVersion "1.1.3-preview.2"
 
 [Setup]
 AppId={{64A5013C-F387-4D38-A961-5018688BA1D7}
