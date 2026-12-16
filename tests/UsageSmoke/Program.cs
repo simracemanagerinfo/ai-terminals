@@ -258,6 +258,96 @@ try
     if (!File.Exists(ClaudePath(customId)) || !File.Exists(codexPath) ||
         !File.Exists(indexPath) || !File.Exists(Path.Combine(claudeFolder, "sessions-index.json")))
         throw new Exception("A virtual folder modified a provider transcript or index.");
+    // Load a genuine legacy v1 document without ParentId, preserving IDs
+    // and placements when creating the first nested folder.
+    var legacyPath = Path.Combine(home, "legacy-folders.json");
+    File.WriteAllText(legacyPath, JsonSerializer.Serialize(new
+    {
+        Version = 1,
+        Projects = new Dictionary<string, object>
+        {
+            [project.ToUpperInvariant()] = new
+            {
+                Folders = new[] { new { development.Id, development.Name } },
+                Placements = new Dictionary<string, object>
+                {
+                    [codexId] = new { FolderId = development.Id, PreviousFolderId = "" }
+                }
+            }
+        }
+    }));
+    var legacyBytes = File.ReadAllText(legacyPath);
+    var tree = SessionOrganization.Open(legacyPath);
+    if (tree.Folders(project).Single().ParentId != SessionOrganization.Unfiled ||
+        tree.FolderOf(project, codexId) != development.Id)
+        throw new Exception("Legacy flat metadata was not preserved.");
+    var backend = tree.Create(project, "Backend", development.Id);
+    var api = tree.Create(project, "API", backend.Id);
+    var separate = tree.Create(project, "Separate");
+    var otherApi = tree.Create(project, "API", separate.Id);
+    if (!File.Exists(legacyPath + ".v1.bak") ||
+        File.ReadAllText(legacyPath + ".v1.bak") != legacyBytes)
+        throw new Exception("Legacy metadata backup missing or changed.");
+    tree.Move(project, codexId, api.Id);
+    if (tree.FolderPath(project, api.Id) != "Development / Backend / API" ||
+        tree.Ancestors(project, api.Id).Select(x => x.Id)
+            .SequenceEqual(new[] { api.Id, backend.Id, development.Id }) == false)
+        throw new Exception("Nested path or ancestors incorrect.");
+    void RejectFolderEdit(Action edit)
+    {
+        try { edit(); }
+        catch (ArgumentException) { return; }
+        throw new Exception("Invalid folder hierarchy edit was accepted.");
+    }
+    RejectFolderEdit(() => tree.Create(project, "api", backend.Id));
+    RejectFolderEdit(() => tree.MoveFolder(project, api.Id, separate.Id));
+    RejectFolderEdit(() => tree.MoveFolder(project, development.Id, api.Id));
+    RejectFolderEdit(() => tree.MoveFolder(project, api.Id, api.Id));
+    RejectFolderEdit(() => tree.MoveFolder(project, api.Id, SessionOrganization.Bin));
+    RejectFolderEdit(() => tree.RemoveFolder(project, backend.Id));
+    if (tree.CanMoveFolder(project, development.Id, api.Id) ||
+        tree.CanMoveFolder(project, api.Id, backend.Id) ||
+        !tree.CanMoveFolder(project, backend.Id, separate.Id))
+        throw new Exception("Folder move menu validation incorrect.");
+    tree.MoveFolder(project, backend.Id, separate.Id);
+    tree.Rename(project, backend.Id, "Services");
+    var persistedTree = SessionOrganization.Open(legacyPath);
+    if (persistedTree.FolderPath(project, api.Id) != "Separate / Services / API" ||
+        persistedTree.FolderOf(project, codexId) != api.Id ||
+        persistedTree.Folders(secondProject).Count != 0 ||
+        LiveFolderRouting.EffectiveFolder(persistedTree, project, null, api.Id) != api.Id)
+        throw new Exception("Moving a subtree lost a nested conversation or project isolation.");
+    persistedTree.Move(project, codexId, SessionOrganization.Bin);
+    persistedTree.Restore(project, codexId);
+    if (persistedTree.FolderOf(project, codexId) != api.Id)
+        throw new Exception("Bin restore lost the nested destination.");
+    persistedTree.RemoveFolder(project, api.Id);
+    if (persistedTree.FolderOf(project, codexId) != SessionOrganization.Unfiled ||
+        !persistedTree.Folders(project).Any(x => x.Id == otherApi.Id))
+        throw new Exception("Removing a leaf folder changed unrelated folders.");
+    var invalidTreePath = Path.Combine(home, "invalid-tree.json");
+    File.WriteAllText(invalidTreePath, JsonSerializer.Serialize(new SessionOrganization.Document
+    {
+        Version = 2,
+        Projects = new Dictionary<string, SessionOrganization.ProjectData>
+        {
+            [project.ToUpperInvariant()] = new()
+            {
+                Folders = [new("cycle", "Cycle") { ParentId = "cycle" }]
+            }
+        }
+    }));
+    var invalidBytes = File.ReadAllText(invalidTreePath);
+    try
+    {
+        SessionOrganization.Open(invalidTreePath);
+        throw new Exception("Cyclic metadata was accepted.");
+    }
+    catch (InvalidDataException) { }
+    if (File.ReadAllText(invalidTreePath) != invalidBytes)
+        throw new Exception("Invalid metadata was overwritten.");
+    Console.WriteLine("[PASS] Nested folders: legacy migration, paths, safe moves, cycles, project isolation, restore and backup");
+
     File.WriteAllText(organizationPath, "{broken-data");
     try
     {
@@ -271,6 +361,30 @@ try
         UiText.T("moveToBin") is not ("Move to Bin" or "Sposta nel Secchio") ||
         UiText.T("unknown-code") != "unknown-code")
         throw new Exception("UI language fallback or Bin translation is invalid.");
+
+    var attention = new AttentionSignals();
+    var otherAttention = new AttentionSignals();
+    if (attention.Read("Do you want to continue?") != 0 ||
+        attention.Read("\a") != 0 ||
+        attention.Read("\x1b]9;4;1;50\a") != 0 ||
+        attention.Read("\x1b]0;title\a") != 0 ||
+        attention.Read("\x1b") != 0 ||
+        otherAttention.Read("]9;Choose an option\a") != 0 ||
+        attention.Read("]9;Choose") != 0 ||
+        attention.Read(" an option\a") != 1 ||
+        attention.Read("\x1b]9;Approval requested\x1b") != 0 ||
+        attention.Read("\\") != 1 ||
+        attention.Read("\x1b]9;" + new string('x', 9000) + "\a") != 0 ||
+        attention.Read("\x1b]9;Another question\a") != 1)
+        throw new Exception("Attention OSC parser failed on split, unrelated, oversized or cross-session output.");
+    if (!AttentionSignals.IsAttentionMarker("input:" + Guid.NewGuid().ToString("N")) ||
+        AttentionSignals.IsAttentionMarker("input:invalid") ||
+        AttentionSignals.IsAttentionMarker("turn-1") ||
+        AttentionSignals.IsResponseInput("\x1b[A") ||
+        !AttentionSignals.IsResponseInput("\r") ||
+        !AttentionSignals.IsResponseInput("\x03"))
+        throw new Exception("Attention marker or response input filtering failed.");
+    Console.WriteLine("[PASS] Input-required notification parser, chunk boundaries, session isolation and filtering");
 
     Console.WriteLine("[PASS] Claude response dedupe; Codex token snapshots/reset; Claude stored titles, explicit Codex titles and response_item fallback");
 

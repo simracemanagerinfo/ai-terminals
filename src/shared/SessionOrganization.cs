@@ -12,7 +12,12 @@ public sealed class SessionOrganization
     public const string Unfiled = "";
     public const string Bin = "__bin__";
 
-    public sealed record FolderInfo(string Id, string Name);
+    public const int MaxFolderDepth = 32;
+
+    public sealed record FolderInfo(string Id, string Name)
+    {
+        public string ParentId { get; init; } = Unfiled;
+    }
 
     public sealed class Placement
     {
@@ -48,12 +53,14 @@ public sealed class SessionOrganization
             try
             {
                 var data = JsonSerializer.Deserialize<Document>(File.ReadAllText(path));
-                if (data is null || data.Version != 1 || data.Projects is null)
+                if (data is null || data.Version is not (1 or 2) || data.Projects is null)
                     throw new InvalidDataException("Unsupported organization metadata version.");
                 foreach (var item in data.Projects.Values)
                 {
                     if (item is null || item.Folders is null || item.Placements is null)
                         throw new InvalidDataException("Invalid organization metadata.");
+                    try { ValidateTree(item.Folders); }
+                    catch (ArgumentException ex) { throw new InvalidDataException("Invalid folder hierarchy.", ex); }
                 }
                 return new SessionOrganization(path, data);
             }
@@ -102,16 +109,89 @@ public sealed class SessionOrganization
             ? placement.FolderId : Unfiled;
     }
 
-    public FolderInfo Create(string project, string name)
+    public FolderInfo Create(string project, string name, string parentId = Unfiled)
     {
         var data = Ensure(project);
         var clean = ValidName(name);
-        if (data.Folders.Any(x => x.Name.Equals(clean, StringComparison.OrdinalIgnoreCase)))
-            throw new ArgumentException("A folder with this name already exists.");
-        var folder = new FolderInfo(Guid.NewGuid().ToString("N"), clean);
+        var folder = new FolderInfo(Guid.NewGuid().ToString("N"), clean) { ParentId = parentId };
+        ValidateTree(data.Folders.Append(folder));
         data.Folders.Add(folder);
         Save();
         return folder;
+    }
+
+    // Returned in leaf-to-root order; the root sentinel is never included.
+    public IReadOnlyList<FolderInfo> Ancestors(string project, string folderId)
+    {
+        var folders = Folders(project).ToDictionary(x => x.Id, StringComparer.Ordinal);
+        return Chain(folders, folderId);
+    }
+
+    public string FolderPath(string project, string folderId)
+        => string.Join(" / ", Ancestors(project, folderId).Reverse().Select(x => x.Name));
+
+    public bool CanMoveFolder(string project, string id, string parentId)
+    {
+        var folders = Folders(project);
+        var current = folders.FirstOrDefault(x => x.Id == id);
+        if (current is null || current.ParentId == parentId) return false;
+        try
+        {
+            ValidateTree(folders.Select(x => x.Id == id ? x with { ParentId = parentId } : x));
+            return true;
+        }
+        catch (ArgumentException) { return false; }
+    }
+
+    public void MoveFolder(string project, string id, string parentId)
+    {
+        var data = Ensure(project);
+        var index = data.Folders.FindIndex(x => x.Id == id);
+        if (index < 0) throw new ArgumentException("Folder not found.");
+        var moved = data.Folders[index] with { ParentId = parentId };
+        ValidateTree(data.Folders.Select(x => x.Id == id ? moved : x));
+        data.Folders[index] = moved;
+        Save();
+    }
+
+    private static IReadOnlyList<FolderInfo> Chain(
+        IReadOnlyDictionary<string, FolderInfo> folders, string folderId)
+    {
+        var chain = new List<FolderInfo>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        while (folderId != Unfiled)
+        {
+            if (folderId is null || !folders.TryGetValue(folderId, out var folder))
+                throw new ArgumentException("Parent folder not found.");
+            if (!seen.Add(folderId))
+                throw new ArgumentException("Folder hierarchy cannot contain a cycle.");
+            chain.Add(folder);
+            if (chain.Count > MaxFolderDepth)
+                throw new ArgumentException("Maximum folder depth exceeded.");
+            folderId = folder.ParentId;
+        }
+        return chain;
+    }
+
+    private static void ValidateTree(IEnumerable<FolderInfo> source)
+    {
+        var folders = new Dictionary<string, FolderInfo>(StringComparer.Ordinal);
+        foreach (var folder in source)
+        {
+            if (folder is null || string.IsNullOrEmpty(folder.Id) ||
+                folder.Id == Bin || folder.ParentId is null ||
+                string.IsNullOrWhiteSpace(folder.Name) || !folders.TryAdd(folder.Id, folder))
+                throw new ArgumentException("Invalid folder hierarchy.");
+        }
+        foreach (var siblings in folders.Values.GroupBy(x => x.ParentId))
+        {
+            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var folder in siblings)
+                if (!names.Add(folder.Name))
+                    throw new ArgumentException("A folder with this name already exists.");
+        }
+        foreach (var folder in folders.Values)
+            Chain(folders, folder.Id);
     }
 
     public void Rename(string project, string id, string name)
@@ -121,6 +201,7 @@ public sealed class SessionOrganization
         if (current < 0) throw new ArgumentException("Folder not found.");
         var clean = ValidName(name);
         if (data.Folders.Any(x => x.Id != id &&
+                                  x.ParentId == data.Folders[current].ParentId &&
                                   x.Name.Equals(clean, StringComparison.OrdinalIgnoreCase)))
             throw new ArgumentException("A folder with this name already exists.");
         data.Folders[current] = data.Folders[current] with { Name = clean };
@@ -131,6 +212,8 @@ public sealed class SessionOrganization
     public void RemoveFolder(string project, string id)
     {
         var data = Ensure(project);
+        if (data.Folders.Any(f => f.ParentId == id))
+            throw new ArgumentException("Move or remove child folders first.");
         if (data.Folders.RemoveAll(f => f.Id == id) == 0)
             throw new ArgumentException("Folder not found.");
         foreach (var placement in data.Placements.Values)
@@ -188,6 +271,17 @@ public sealed class SessionOrganization
 
     private void Save()
     {
+        // A v1 reader must not flatten nested folders on save. Old files
+        // remain readable until the first actual hierarchy is persisted.
+        if (_state.Version == 1 && _state.Projects.Values.Any(p => p.Folders.Any(f => f.ParentId != Unfiled)))
+        {
+            // Keep the last flat-format file for manual rollback. Never
+            // replace an existing backup or overwrite it on later updates.
+            var backup = _file + ".v1.bak";
+            if (File.Exists(_file) && !File.Exists(backup))
+                File.Copy(_file, backup, overwrite: false);
+            _state.Version = 2;
+        }
         var parent = Path.GetDirectoryName(_file)!;
         Directory.CreateDirectory(parent);
         var temp = Path.Combine(parent, ".folders-" + Guid.NewGuid().ToString("N") + ".tmp");

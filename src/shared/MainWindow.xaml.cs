@@ -49,6 +49,15 @@ public partial class MainWindow : Window
     public MainWindow(string requestedProject)
     {
         InitializeComponent();
+        var assembly = typeof(MainWindow).Assembly;
+        var fullVersion = System.Reflection.CustomAttributeExtensions
+            .GetCustomAttribute<System.Reflection.AssemblyInformationalVersionAttribute>(assembly)
+            ?.InformationalVersion ?? assembly.GetName().Version?.ToString() ?? "unknown";
+        var parts = fullVersion.Split('+', 2);
+        var revision = parts.Length == 2 ? parts[1] : "";
+        VersionLabel.Text = "v" + parts[0] +
+            (revision.Length > 0 ? " · " + revision[..Math.Min(7, revision.Length)] : "");
+        VersionLabel.ToolTip = TerminalBrand.Title + " " + fullVersion;
         ConversationsList.ItemsSource = _sidebar;
         // Pre-attach an empty menu: WPF may not open a context menu on the
         // first right-click when ContextMenu is initially null.
@@ -59,6 +68,15 @@ public partial class MainWindow : Window
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
         { _organizationLoadError = ex.Message; }
         ApplyLanguage();
+        ConversationsList.PreviewKeyDown += (_, e) =>
+        {
+            if ((e.Key == Key.Enter || e.Key == Key.Space) &&
+                ConversationsList.SelectedItem is SidebarRow { IsHeader: true } section)
+            {
+                ToggleFolder(section);
+                e.Handled = true;
+            }
+        };
         PreviewKeyDown += (_, e) =>
         {
             if (e.Key == Key.F && Keyboard.Modifiers == ModifierKeys.Control)
@@ -191,7 +209,13 @@ public partial class MainWindow : Window
                     {
                         if (IsActive && _visibleTerminalId == id)
                             MarkRead(active);
-                        await active.Terminal.WriteAsync(dataValue.GetString() ?? "");
+                        var input = dataValue.GetString() ?? "";
+                        if (active.WaitingForInput && AttentionSignals.IsResponseInput(input))
+                        {
+                            active.WaitingForInput = false;
+                            UpdateSidebar();
+                        }
+                        await active.Terminal.WriteAsync(input);
                     }
                     break;
                 case "copy":
@@ -255,7 +279,15 @@ public partial class MainWindow : Window
             buf.Append(item.Text);
         }
         foreach (var (id, value) in buffers)
-            Send(new { type = "output", id, data = value.ToString() });
+        {
+            var data = value.ToString();
+            if (_sessions.TryGetValue(id, out var active) &&
+                active.Provider == "Codex" && active.CompletionSignalPath is not null &&
+                active.Status is "Avvio" or "In esecuzione" &&
+                active.Attention.Read(data) > 0)
+                RequestAttention(active);
+            Send(new { type = "output", id, data });
+        }
     }
 
     private static string QuoteWindowsArgument(string input)
@@ -377,6 +409,7 @@ public partial class MainWindow : Window
         {
             if (_closing || !_sessions.ContainsKey(id)) return;
             item.Status = "Terminata";
+            item.WaitingForInput = false;
             UpdateSidebar();
             Send(new { type = "exited", id, code });
             if (_visibleTerminalId == id)
@@ -481,38 +514,56 @@ public partial class MainWindow : Window
             var turns = CodexCompletionSignals.ReadNewTurnIds(
                 session.CompletionSignalPath, ref read, session.SeenNotifications);
             session.NotificationsRead = read;
-            if (turns.Count == 0) continue;
-
-            if (session.Provider == "Codex")
+            foreach (var marker in turns)
             {
-                foreach (var marker in turns)
+                if (AttentionSignals.IsAttentionMarker(marker))
                 {
-                    if (!CodexCompletionSignals.TryGetThreadId(marker, out var threadId))
-                        continue;
+                    if (session.Status is "Avvio" or "In esecuzione")
+                        RequestAttention(session);
+                    continue;
+                }
+
+                if (session.Provider == "Codex" &&
+                    CodexCompletionSignals.TryGetThreadId(marker, out var threadId))
+                {
                     session.ClaudeSessionId ??= threadId;
-                    if (session.PendingFolderId is not { } folder || _organization is null)
-                        continue;
-                    try
+                    if (session.PendingFolderId is { } folder && _organization is not null)
                     {
-                        _organization.Move(session.ProjectPath, threadId, folder);
-                        session.PendingFolderId = null;
-                    }
-                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
-                    {
-                        FooterStatus.Text = UiText.T("organizationError", ex.Message);
+                        try
+                        {
+                            _organization.Move(session.ProjectPath, threadId, folder);
+                            session.PendingFolderId = null;
+                        }
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+                        {
+                            FooterStatus.Text = UiText.T("organizationError", ex.Message);
+                        }
                     }
                 }
-            }
 
-            session.Unread = true;
-            changed = true;
-            if (!IsActive || WindowState == System.Windows.WindowState.Minimized)
-                ShowCompletionToast(session);
+                session.WaitingForInput = false;
+                session.Unread = true;
+                changed = true;
+                if (!IsActive || WindowState == System.Windows.WindowState.Minimized)
+                    ShowCompletionToast(session);
+            }
         }
         if (changed) UpdateSidebar();
     }
 
-    private void ShowCompletionToast(LiveItem session)
+    private void RequestAttention(LiveItem session)
+    {
+        // Multiple native notifications for the same unanswered question
+        // must not create repeated popups. Reading a chat is not answering it.
+        if (session.WaitingForInput) return;
+        session.WaitingForInput = true;
+        UpdateSidebar();
+        if (!IsActive || WindowState == System.Windows.WindowState.Minimized ||
+            _visibleTerminalId != session.Id)
+            ShowCompletionToast(session, waitingForInput: true);
+    }
+
+    private void ShowCompletionToast(LiveItem session, bool waitingForInput = false)
     {
         try
         {
@@ -527,7 +578,7 @@ public partial class MainWindow : Window
                 UpdateSidebar(preferredTerminalId: target.Id);
                 Activate();
                 MarkRead(target);
-            });
+            }, waitingForInput);
             _completionToast = toast;
             toast.Closed += (_, _) =>
             {
@@ -564,6 +615,30 @@ public partial class MainWindow : Window
     private string SectionKey(string folderId)
         => "section:" + _project + ":" + folderId;
 
+    private void ExpandFolderPath(string folderId)
+    {
+        if (_project is null) return;
+        if (folderId == SessionOrganization.Unfiled || folderId == SessionOrganization.Bin)
+        {
+            _collapsedFolders.Remove(SectionKey(folderId.Length == 0 ? "__unfiled__" : folderId));
+            return;
+        }
+        if (_organization is null) return;
+        foreach (var folder in _organization.Ancestors(_project, folderId))
+        {
+            var key = SectionKey(folder.Id);
+            _initializedFolderSections.Add(key);
+            _collapsedFolders.Remove(key);
+        }
+    }
+
+    private void ToggleFolder(SidebarRow section)
+    {
+        if (!_collapsedFolders.Add(section.Key))
+            _collapsedFolders.Remove(section.Key);
+        UpdateSidebar();
+    }
+
     private string EffectiveFolder(LiveItem item) =>
         LiveFolderRouting.EffectiveFolder(
             _organization, item.ProjectPath, item.ClaudeSessionId, item.PendingFolderId);
@@ -584,23 +659,28 @@ public partial class MainWindow : Window
                 detail.Contains(search, StringComparison.OrdinalIgnoreCase);
         }
 
-        void AddHeader(string key, string name, int count, string? folderId = null)
+        void AddHeader(string key, string name, int count, string? folderId = null, int waiting = 0, int depth = 0)
         {
             var collapsed = _collapsedFolders.Contains(key);
             var symbol = folderId == SessionOrganization.Bin ? "🪣" : "▣";
             rows.Add(new SidebarRow(key, (collapsed ? "▸ " : "▾ ") + symbol +
-                "  " + name + " (" + count + ")", "", null, null,
-                IsHeader: true, FolderId: folderId));
+                "  " + name + " (" + count + ")" +
+                (waiting > 0 ? " · ! " + waiting : ""), "", null, null,
+                IsUnread: waiting > 0, IsHeader: true, FolderId: folderId,
+                Indent: new Thickness(Math.Min(depth, 12) * 13, 0, 0, 0)));
         }
 
-        void AddLiveRow(LiveItem active)
+        void AddLiveRow(LiveItem active, int depth = 1)
         {
-            var title = active.Unread ? "● " + active.Label : active.Label;
+            var title = active.WaitingForInput ? "! " + active.Label :
+                active.Unread ? "● " + active.Label : active.Label;
             var detail = active.Provider + " · " + DisplayStatus(active.Status) +
                          " · " + Path.GetFileName(active.ProjectPath) +
-                         (active.Unread ? " · " + UiText.T("responseReady") : "");
+                         (active.WaitingForInput ? " · " + UiText.T("inputRequired") :
+                          active.Unread ? " · " + UiText.T("responseReady") : "");
             rows.Add(new SidebarRow("live:" + active.Id, title, detail, active, null,
-                IsUnread: active.Unread, Indent: new Thickness(15, 0, 0, 0)));
+                IsUnread: active.Unread || active.WaitingForInput,
+                Indent: new Thickness(Math.Min(depth, 13) * 13, 0, 0, 0)));
         }
 
         // When switching projects, keep processes from other projects reachable
@@ -613,7 +693,8 @@ public partial class MainWindow : Window
         if (otherProjectLive.Length > 0)
         {
             const string activeSection = "section:active";
-            AddHeader(activeSection, UiText.T("otherProjectActive"), otherProjectLive.Length);
+            AddHeader(activeSection, UiText.T("otherProjectActive"), otherProjectLive.Length,
+                waiting: otherProjectLive.Count(x => x.WaitingForInput));
             if (!_collapsedFolders.Contains(activeSection))
                 foreach (var active in otherProjectLive)
                     AddLiveRow(active);
@@ -645,31 +726,52 @@ public partial class MainWindow : Window
                 _live.FirstOrDefault(x => x.Id == preferredTerminalId) is { } target &&
                 target.ProjectPath.Equals(_project, StringComparison.OrdinalIgnoreCase))
             {
-                var folderId = EffectiveFolder(target);
-                var key = folderId.Length == 0 ? "__unfiled__" : folderId;
-                _collapsedFolders.Remove(SectionKey(key));
+                ExpandFolderPath(EffectiveFolder(target));
             }
 
             var currentProjectLive = _live.Where(active =>
                 active.ProjectPath.Equals(_project, StringComparison.OrdinalIgnoreCase))
                 .ToArray();
 
-            void AddFolder(string folderId, string title)
-            {
-                var assignedLive = currentProjectLive.Where(active =>
-                    EffectiveFolder(active) == folderId).ToArray();
-                var assignedHistory = history.Where(h =>
-                    (_organization?.FolderOf(_project, h.Id) ??
-                     SessionOrganization.Unfiled) == folderId).ToArray();
+            var folders = _organization?.Folders(_project) ?? [];
+            var children = folders.ToLookup(x => x.ParentId);
+            var activeByFolder = currentProjectLive.ToLookup(EffectiveFolder);
+            var historyByFolder = history.ToLookup(h =>
+                _organization?.FolderOf(_project, h.Id) ?? SessionOrganization.Unfiled);
+            var totals = new Dictionary<string, (int Count, int Waiting)>(StringComparer.Ordinal);
 
+            (int Count, int Waiting) CountTree(string folderId)
+            {
+                if (totals.TryGetValue(folderId, out var cached)) return cached;
+                var count = activeByFolder[folderId].Count() + historyByFolder[folderId].Count();
+                var waiting = activeByFolder[folderId].Count(x => x.WaitingForInput);
+                // Unorganized is also the root sentinel, not a parent folder
+                // in the UI. Its count must exclude all custom root folders.
+                if (folderId != SessionOrganization.Unfiled && folderId != SessionOrganization.Bin)
+                    foreach (var child in children[folderId])
+                    {
+                        var childCount = CountTree(child.Id);
+                        count += childCount.Count;
+                        waiting += childCount.Waiting;
+                    }
+                return totals[folderId] = (count, waiting);
+            }
+
+            void AddFolder(string folderId, string title, int depth = 0)
+            {
                 var key = folderId.Length == 0 ? "__unfiled__" : folderId;
                 var section = SectionKey(key);
-                AddHeader(section, title, assignedLive.Length + assignedHistory.Length, folderId);
+                var total = CountTree(folderId);
+                AddHeader(section, title, total.Count, folderId, total.Waiting, depth);
                 if (_collapsedFolders.Contains(section)) return;
 
-                foreach (var active in assignedLive.Where(MatchesLive))
-                    AddLiveRow(active);
-                foreach (var historical in assignedHistory.Where(h =>
+                if (folderId != SessionOrganization.Unfiled && folderId != SessionOrganization.Bin)
+                    foreach (var child in children[folderId])
+                        AddFolder(child.Id, child.Name, depth + 1);
+
+                foreach (var active in activeByFolder[folderId].Where(MatchesLive))
+                    AddLiveRow(active, depth + 1);
+                foreach (var historical in historyByFolder[folderId].Where(h =>
                     search.Length == 0 ||
                     h.Title.Contains(search, StringComparison.OrdinalIgnoreCase) ||
                     h.Id.Contains(search, StringComparison.OrdinalIgnoreCase)))
@@ -679,12 +781,11 @@ public partial class MainWindow : Window
                         historical.Provider + " · " + UiText.T("statusHistory") +
                             " · " + historical.Modified,
                         null, historical,
-                        Indent: new Thickness(15, 0, 0, 0)));
+                        Indent: new Thickness(Math.Min(depth + 1, 13) * 13, 0, 0, 0)));
             }
 
-            if (_organization is not null)
-                foreach (var folder in _organization.Folders(_project))
-                    AddFolder(folder.Id, folder.Name);
+            foreach (var folder in children[SessionOrganization.Unfiled])
+                AddFolder(folder.Id, folder.Name);
             AddFolder(SessionOrganization.Unfiled, UiText.T("unorganized"));
 
             // The Bin always stays last, below all active and stored chats.
@@ -776,8 +877,9 @@ public partial class MainWindow : Window
         }
     }
 
-    private static string FolderLabel(SessionOrganization.FolderInfo folder)
-        => folder.Name;
+    private string FolderLabel(SessionOrganization.FolderInfo folder)
+        => _project is not null && _organization is not null
+            ? _organization.FolderPath(_project, folder.Id) : folder.Name;
 
     private string? PromptFolderName(string heading, string initial = "")
     {
@@ -824,7 +926,15 @@ public partial class MainWindow : Window
             ShowError(ex.Message.Contains("already exists", StringComparison.OrdinalIgnoreCase)
                 ? UiText.T("folderDuplicate") :
                 ex.Message.Contains("reserved", StringComparison.OrdinalIgnoreCase)
-                    ? UiText.T("folderReserved") : UiText.T("folderInvalid"));
+                    ? UiText.T("folderReserved") :
+                ex.Message.Contains("depth", StringComparison.OrdinalIgnoreCase)
+                    ? UiText.T("folderDepth", SessionOrganization.MaxFolderDepth) :
+                ex.Message.Contains("child folders", StringComparison.OrdinalIgnoreCase)
+                    ? UiText.T("folderHasChildren") :
+                ex.Message.Contains("not found", StringComparison.OrdinalIgnoreCase)
+                    ? UiText.T("folderNotFound") :
+                ex.Message.Contains("cycle", StringComparison.OrdinalIgnoreCase)
+                    ? UiText.T("folderCycle") : UiText.T("folderInvalid"));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -833,11 +943,28 @@ public partial class MainWindow : Window
     }
 
     private void NewFolder_Click(object sender, RoutedEventArgs e)
+        => CreateFolder(SessionOrganization.Unfiled);
+
+    private void CreateFolder(string parentId)
     {
         if (_project is null || _organization is null) return;
-        var name = PromptFolderName(UiText.T("folderCreate"));
+        var name = PromptFolderName(UiText.T(parentId.Length == 0 ? "folderCreate" : "subfolderCreate"));
         if (name is null) return;
-        EditFolders(() => _organization.Create(_project, name));
+        EditFolders(() =>
+        {
+            _organization.Create(_project, name, parentId);
+            if (parentId.Length > 0) ExpandFolderPath(parentId);
+        });
+    }
+
+    private void MoveVirtualFolder(string id, string parentId)
+    {
+        if (_project is null || _organization is null) return;
+        EditFolders(() =>
+        {
+            _organization.MoveFolder(_project, id, parentId);
+            if (parentId.Length > 0) ExpandFolderPath(parentId);
+        });
     }
 
     private void RenameFolder(string id)
@@ -855,6 +982,11 @@ public partial class MainWindow : Window
         if (_project is null || _organization is null) return;
         var folder = _organization.Folders(_project).FirstOrDefault(f => f.Id == id);
         if (folder is null) return;
+        if (_organization.Folders(_project).Any(x => x.ParentId == id))
+        {
+            ShowError(UiText.T("folderHasChildren"));
+            return;
+        }
         if (MessageBox.Show(this, UiText.T("folderDeletePrompt", folder.Name),
                 UiText.T("folderDelete"), MessageBoxButton.YesNo, MessageBoxImage.Question)
             != MessageBoxResult.Yes) return;
@@ -881,6 +1013,8 @@ public partial class MainWindow : Window
         {
             if (target == "__restore__") _organization.Restore(_project, session.Id);
             else _organization.Move(_project, session.Id, target);
+            var destination = _organization.FolderOf(_project, session.Id);
+            if (destination != SessionOrganization.Bin) ExpandFolderPath(destination);
         });
     }
 
@@ -916,7 +1050,7 @@ public partial class MainWindow : Window
             // selected folder in memory until the session-scoped hook fires.
             session.PendingFolderId = target;
         }
-        _collapsedFolders.Remove(SectionKey(target.Length == 0 ? "__unfiled__" : target));
+        ExpandFolderPath(target);
         UpdateSidebar(preferredTerminalId: session.Id);
     }
 
@@ -933,6 +1067,16 @@ public partial class MainWindow : Window
         var container = source is null ? null :
             ItemsControl.ContainerFromElement(ConversationsList, source) as ListBoxItem;
         if (container?.DataContext is not SidebarRow row) return;
+        // Handle every physical header click, even when it is already selected.
+        // SelectionChanged is not a click event and never fires twice on the
+        // same selected item, which previously made folders stick open.
+        if (row.IsHeader)
+        {
+            ConversationsList.SelectedItem = row;
+            ToggleFolder(row);
+            e.Handled = true;
+            return;
+        }
         if (row.History is { } history &&
             history.Directory.Equals(_project, StringComparison.OrdinalIgnoreCase))
             _draggingRow = row;
@@ -1035,6 +1179,18 @@ public partial class MainWindow : Window
             menu.Items.Add(newChat);
             if (folderId.Length > 0)
             {
+                menu.Items.Add(Item(UiText.T("subfolderCreate"), () => CreateFolder(folderId)));
+                var move = new MenuItem { Header = UiText.T("folderMove") };
+                if (_organization.CanMoveFolder(_project, folderId, SessionOrganization.Unfiled))
+                    move.Items.Add(Item(UiText.T("folderRoot"), () => MoveVirtualFolder(folderId, SessionOrganization.Unfiled)));
+                foreach (var folder in _organization.Folders(_project))
+                {
+                    if (!_organization.CanMoveFolder(_project, folderId, folder.Id)) continue;
+                    var parent = folder.Id;
+                    move.Items.Add(Item(FolderLabel(folder), () => MoveVirtualFolder(folderId, parent)));
+                }
+                move.IsEnabled = move.Items.Count > 0;
+                menu.Items.Add(move);
                 menu.Items.Add(new Separator());
                 menu.Items.Add(Item(UiText.T("folderRename"), () => RenameFolder(folderId)));
                 menu.Items.Add(Item(UiText.T("folderDelete"), () => RemoveFolder(folderId)));
@@ -1053,7 +1209,7 @@ public partial class MainWindow : Window
                 foreach (var folder in _organization.Folders(_project))
                 {
                     var destination = folder.Id;
-                    submenu.Items.Add(Item(folder.Name,
+                    submenu.Items.Add(Item(FolderLabel(folder),
                         () => MoveHistory(conversation, destination)));
                 }
                 menu.Items.Add(submenu);
@@ -1072,7 +1228,7 @@ public partial class MainWindow : Window
             foreach (var folder in _organization.Folders(_project))
             {
                 var targetFolder = folder.Id;
-                submenu.Items.Add(Item(folder.Name,
+                submenu.Items.Add(Item(FolderLabel(folder),
                     () => MoveLive(active, targetFolder)));
             }
             menu.Items.Add(submenu);
@@ -1161,13 +1317,7 @@ public partial class MainWindow : Window
     private void ConversationsList_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (_updatingSidebar) return;
-        if (ConversationsList.SelectedItem is SidebarRow { IsHeader: true } section)
-        {
-            if (!_collapsedFolders.Add(section.Key))
-                _collapsedFolders.Remove(section.Key);
-            UpdateSidebar();
-            return;
-        }
+        if (ConversationsList.SelectedItem is SidebarRow { IsHeader: true }) return;
         if (ConversationsList.SelectedItem is SidebarRow { Live: { } active })
         {
             ShowActiveTerminal(active);
@@ -1248,6 +1398,8 @@ public partial class MainWindow : Window
         public int NotificationsRead { get; set; }
         public HashSet<string> SeenNotifications { get; } = new(StringComparer.Ordinal);
         public bool Unread { get; set; }
+        public bool WaitingForInput { get; set; }
+        public AttentionSignals Attention { get; } = new();
         public string ProjectPath { get; }
         public string Provider { get; }
         public ConPtySession Terminal { get; }
